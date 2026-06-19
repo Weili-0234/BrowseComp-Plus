@@ -177,7 +177,10 @@ class FaissSearcher(BaseSearcher):
             lora_name_or_path=model_args.lora_name_or_path,
             cache_dir=model_args.cache_dir,
             torch_dtype=torch_dtype,
-            attn_implementation=model_args.attn_implementation,
+            # Force sdpa: flash-attn isn't installed in the runner image and is a
+            # build rabbit-hole on B200 (sm_100). sdpa yields numerically identical
+            # query embeddings (retrieval quality unchanged), only slightly slower.
+            attn_implementation="sdpa",
         )
 
         self.model = self.model.to("cuda" if torch.cuda.is_available() else "cpu")

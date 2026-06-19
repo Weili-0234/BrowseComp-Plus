@@ -131,12 +131,37 @@ class SearchToolHandler:
         return json.dumps(result, indent=2)
 
 
+def _make_usage_writer(path):
+    """Return a thread-safe writer appending one JSON record per line to `path`,
+    or None if no path is given. Captures the per-call usage feed that joins client
+    calls to engine-log requests via response.id (the only client-capturable join
+    key: the SDK does not expose the body request_id, and vLLM ignores
+    prompt_cache_key)."""
+    if not path:
+        return None
+    import threading
+
+    out_path = Path(path).expanduser()
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    lock = threading.Lock()
+    fh = open(out_path, "a", encoding="utf-8")
+
+    def _write(record: dict):
+        with lock:
+            fh.write(json.dumps(record, default=str) + "\n")
+            fh.flush()
+
+    return _write
+
+
 def run_conversation_with_tools(
     client: openai.OpenAI,
     initial_request: dict,
     tool_handler: SearchToolHandler,
     max_iterations: int = 100,
     verbose: bool = False,
+    query_id: str | None = None,
+    usage_writer=None,
 ):
 
     tool_usage = {}
@@ -160,6 +185,23 @@ def run_conversation_with_tools(
             continue
 
         response_dict = response.model_dump(mode="python")
+
+        # Trace capture: one usage line per /v1/responses call, tagged with the
+        # query_id. response.id is the only client-capturable key that joins to the
+        # engine-log base_request_id. A single query fires many calls (one per tool
+        # round, plus reasoning-pop retries), so this is intentionally NOT 1:1.
+        if usage_writer is not None:
+            _usage = response_dict.get("usage") or {}
+            _itd = _usage.get("input_tokens_details") or {}
+            usage_writer(
+                {
+                    "request_id": response_dict.get("id"),
+                    "prompt_cache_key": query_id,
+                    "input_tokens": _usage.get("input_tokens"),
+                    "cached_tokens": _itd.get("cached_tokens"),
+                    "output_tokens": _usage.get("output_tokens"),
+                }
+            )
 
         messages.extend(response_dict["output"])
 
@@ -317,7 +359,11 @@ def _persist_response(
 
 
 def _process_tsv_dataset(
-    tsv_path: str, client: openai.OpenAI, args, tool_handler: SearchToolHandler
+    tsv_path: str,
+    client: openai.OpenAI,
+    args,
+    tool_handler: SearchToolHandler,
+    usage_writer=None,
 ):
     """Process a TSV file of (id \t query) pairs sequentially and persist responses."""
 
@@ -374,7 +420,13 @@ def _process_tsv_dataset(
 
         try:
             messages, tool_usage, status = run_conversation_with_tools(
-                client, initial_request, tool_handler, args.max_iterations, args.verbose
+                client,
+                initial_request,
+                tool_handler,
+                args.max_iterations,
+                args.verbose,
+                query_id=qid,
+                usage_writer=usage_writer,
             )
 
             if status == "completed":
@@ -461,6 +513,13 @@ def main():
     parser.add_argument(
         "--model-url", default="http://localhost:8000/v1", help="Model URL"
     )
+    parser.add_argument(
+        "--usage-jsonl",
+        default=None,
+        help="If set, append one JSON line per /v1/responses call with "
+        "{request_id (=response.id), prompt_cache_key (=query_id), input_tokens, "
+        "cached_tokens, output_tokens} for engine-log join and cache analysis.",
+    )
 
     # Searcher selection and shared tool options --------------------------
     parser.add_argument(
@@ -519,6 +578,8 @@ def main():
         include_get_document=args.get_document,
     )
 
+    usage_writer = _make_usage_writer(args.usage_jsonl)
+
     if isinstance(args.query, str):
         qstr = args.query.strip()
         if qstr.lower().endswith(".tsv"):
@@ -527,7 +588,7 @@ def main():
                 if potential_path.is_file():
                     print("Processing TSV dataset", potential_path)
                     _process_tsv_dataset(
-                        str(potential_path), client, args, tool_handler
+                        str(potential_path), client, args, tool_handler, usage_writer
                     )
                     return
             except OSError:
@@ -549,7 +610,13 @@ def main():
     }
 
     messages, tool_usage, status = run_conversation_with_tools(
-        client, initial_request, tool_handler, args.max_iterations, args.verbose
+        client,
+        initial_request,
+        tool_handler,
+        args.max_iterations,
+        args.verbose,
+        query_id=None,
+        usage_writer=usage_writer,
     )
 
     _persist_response(

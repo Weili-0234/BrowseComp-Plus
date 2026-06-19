@@ -109,6 +109,27 @@ class SearchToolHandler:
         return json.dumps(result, indent=2)
 
 
+def _make_usage_writer(path):
+    """Return a thread-safe writer appending one JSON record per line to `path`,
+    or None if no path is given. Captures the per-call usage feed that joins client
+    calls to engine-log requests via the chat-completion id."""
+    if not path:
+        return None
+    import threading
+
+    out_path = Path(path).expanduser()
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    lock = threading.Lock()
+    fh = open(out_path, "a", encoding="utf-8")
+
+    def _write(record: dict):
+        with lock:
+            fh.write(json.dumps(record, default=str) + "\n")
+            fh.flush()
+
+    return _write
+
+
 def run_conversation_with_tools(
     client: OpenAI,
     *,
@@ -121,6 +142,8 @@ def run_conversation_with_tools(
     temperature: Optional[float] = None,
     top_p: Optional[float] = None,
     max_iterations: int = 100,
+    query_id: str | None = None,
+    usage_writer=None,
 ):
     tools = tool_handler.get_tool_definitions()
 
@@ -191,6 +214,24 @@ def run_conversation_with_tools(
                     cached_this = 0
 
             cumulative_usage["prompt_tokens_cached"] += cached_this
+
+        # Trace capture: one usage line per chat.completions call, tagged with the
+        # query_id. completion.id is the join key to the engine log. On the Chat path
+        # cached_tokens lives in prompt_tokens_details (NOT input_tokens_details).
+        if usage_writer is not None:
+            _ptd = getattr(usage, "prompt_tokens_details", None) if usage else None
+            _cached = getattr(_ptd, "cached_tokens", None) if _ptd is not None else None
+            if _cached is None and usage is not None:
+                _cached = getattr(usage, "prompt_cache_hit_tokens", None)
+            usage_writer(
+                {
+                    "request_id": getattr(completion, "id", None),
+                    "prompt_cache_key": query_id,
+                    "input_tokens": getattr(usage, "prompt_tokens", None) if usage else None,
+                    "cached_tokens": _cached,
+                    "output_tokens": getattr(usage, "completion_tokens", None) if usage else None,
+                }
+            )
 
         assistant_msg = choice.message.model_dump()
         
@@ -300,7 +341,7 @@ def _persist_response(out_dir: str, *, model: str, query_id: str | None, system_
     print("Saved response to", filename, "| tool call counts:", tool_call_counts)
 
 
-def _process_tsv_dataset(tsv_path: str, client: OpenAI, args, tool_handler: SearchToolHandler):
+def _process_tsv_dataset(tsv_path: str, client: OpenAI, args, tool_handler: SearchToolHandler, usage_writer=None):
     dataset_path = Path(tsv_path)
     if not dataset_path.is_file():
         raise FileNotFoundError(f"TSV file not found: {tsv_path}")
@@ -353,6 +394,8 @@ def _process_tsv_dataset(tsv_path: str, client: OpenAI, args, tool_handler: Sear
                 temperature=args.temperature,
                 top_p=args.top_p,
                 max_iterations=args.max_iterations,
+                query_id=qid,
+                usage_writer=usage_writer,
             )
 
             with completed_lock:
@@ -390,9 +433,28 @@ def main():
     parser = argparse.ArgumentParser(description="Call GLM (OpenAI-compatible) with native function calling and local search.")
     parser.add_argument("--query", default="topics-qrels/queries.tsv", help="User query text or path to TSV. Wrap in quotes if contains spaces.")
     parser.add_argument("--model", default="glm-4.6", help="Model name (default: %(default)s)")
+    parser.add_argument(
+        "--base-url",
+        default=None,
+        help="OpenAI-compatible base URL. If set (e.g. http://localhost:8000/v1 for a local "
+        "vLLM serving INTELLECT-3), overrides the default hosted Z.ai endpoint.",
+    )
+    parser.add_argument(
+        "--api-key",
+        default=None,
+        help="API key for the endpoint. Defaults to ZAI_API_KEY for Z.ai, or 'EMPTY' when "
+        "--base-url points at a local server.",
+    )
     parser.add_argument("--max_tokens", type=int, default=20000, help="Max tokens to generate (default: %(default)s)")
     parser.add_argument("--system", default=None, help="Optional system prompt")
     parser.add_argument("--output-dir", default="runs/bm25/glm_4_6", help="Directory to store logs (default: %(default)s)")
+    parser.add_argument(
+        "--usage-jsonl",
+        default=None,
+        help="If set, append one JSON line per chat.completions call with "
+        "{request_id (=completion.id), prompt_cache_key (=query_id), input_tokens, "
+        "cached_tokens, output_tokens} for engine-log join and cache analysis.",
+    )
     parser.add_argument("--query-template", choices=["QUERY_TEMPLATE", "QUERY_TEMPLATE_NO_GET_DOCUMENT", "QUERY_TEMPLATE_NO_GET_DOCUMENT_NO_CITATION"], default="QUERY_TEMPLATE_NO_GET_DOCUMENT", help="Specify the query template to use")
     parser.add_argument("--temperature", type=float, default=None, help="Temperature for the model (default: use model defaults)")
     parser.add_argument("--top_p", type=float, default=None, help="Top P for the model (default: use model defaults)")
@@ -460,11 +522,23 @@ def main():
         print(f"[DEBUG] Setting HF home from CLI argument: {args.hf_home}")
         os.environ['HF_HOME'] = args.hf_home
 
-    api_key = os.getenv("ZAI_API_KEY")
-    if not api_key:
-        raise RuntimeError("ZAI_API_KEY is not set in environment")
+    # Endpoint selection: an explicit --base-url (e.g. a local vLLM OpenAI-compatible
+    # server hosting INTELLECT-3) takes precedence; otherwise fall back to the hosted
+    # Z.ai GLM API so existing usage keeps working unchanged.
+    if args.base_url:
+        base_url = args.base_url
+        api_key = args.api_key or os.getenv("OPENAI_API_KEY") or "EMPTY"
+    else:
+        base_url = "https://api.z.ai/api/paas/v4/"
+        api_key = args.api_key or os.getenv("ZAI_API_KEY")
+        if not api_key:
+            raise RuntimeError(
+                "ZAI_API_KEY is not set in environment (or pass --base-url for a local endpoint)"
+            )
 
-    client = OpenAI(api_key=api_key, base_url="https://api.z.ai/api/paas/v4/")
+    client = OpenAI(api_key=api_key, base_url=base_url)
+
+    usage_writer = _make_usage_writer(args.usage_jsonl)
 
     searcher = searcher_class(args)
 
@@ -492,7 +566,7 @@ def main():
             potential_path = Path(qstr)
             try:
                 if potential_path.is_file():
-                    _process_tsv_dataset(str(potential_path), client, args, tool_handler)
+                    _process_tsv_dataset(str(potential_path), client, args, tool_handler, usage_writer)
                     return
             except OSError:
                 pass
@@ -509,6 +583,8 @@ def main():
         temperature=args.temperature,
         top_p=args.top_p,
         max_iterations=args.max_iterations,
+        query_id=None,
+        usage_writer=usage_writer,
     )
 
     _persist_response(

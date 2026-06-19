@@ -5,7 +5,15 @@ Searchers package for different search implementations.
 from enum import Enum
 
 from .base import BaseSearcher
-from .bm25_searcher import BM25Searcher
+
+# bm25_searcher imports pyserini (→ JVM/JDK). Make it optional so a FAISS-only
+# runner needs neither pyserini nor a JDK. bm25 retriever is simply unavailable
+# if pyserini is not installed; we never select it for this eval.
+try:
+    from .bm25_searcher import BM25Searcher
+except ImportError:  # pragma: no cover - pyserini/JDK not installed
+    BM25Searcher = None
+
 from .custom_searcher import CustomSearcher
 from .faiss_searcher import FaissSearcher, ReasonIrSearcher
 
